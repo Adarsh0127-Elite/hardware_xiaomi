@@ -25,6 +25,7 @@ class UdfpsHandler {
     virtual void onAuthenticationSucceeded() {};
     virtual void onAuthenticationFailed() {};
     virtual void cancel() {};
+    virtual void onOperationStart() {};
 };
 
 struct UdfpsHandlerFactory {

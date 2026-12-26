@@ -10,6 +10,7 @@
 #include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <android/log.h>
+#include <atomic>
 #include <hardware/hardware.h>
 #include <log/log.h>
 #ifndef IMPL_V2
@@ -73,6 +74,7 @@ class Session : public BnSession {
     fingerprint_device_t* mDevice;
     LockoutTracker mLockoutTracker;
     bool mClosed = false;
+    std::atomic<bool> mIsOperationActive = false;
 
     // static ndk::ScopedAStatus ErrorFilter(int32_t error);
     static Error VendorErrorFilter(int32_t error, int32_t* vendorCode);

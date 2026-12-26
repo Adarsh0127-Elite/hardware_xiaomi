@@ -63,6 +63,10 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
                                    std::shared_ptr<ICancellationSignal>* out) {
     hw_auth_token_t authToken;
     translate(hat, authToken);
+    if (mUdfpsHandler) {
+        mUdfpsHandler->onOperationStart();
+    }
+    mIsOperationActive = true;
 #ifndef IMPL_V2
     int error = mDevice->enroll(mDevice, &authToken, mUserId, 60);
 #else
@@ -70,6 +74,10 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
 #endif
     if (error) {
         ALOGE("enroll failed: %d", error);
+        mIsOperationActive = false;
+        if (mUdfpsHandler) {
+            mUdfpsHandler->cancel();
+        }
         mCb->onError(Error::UNABLE_TO_PROCESS, error);
     }
 
@@ -79,7 +87,18 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
 
 ndk::ScopedAStatus Session::authenticate(int64_t operationId,
                                          std::shared_ptr<ICancellationSignal>* out) {
-    checkSensorLockout();
+    bool lockedOut = checkSensorLockout();
+    if (!lockedOut) {
+        if (mUdfpsHandler) {
+            mUdfpsHandler->onOperationStart();
+        }
+        mIsOperationActive = true;
+    } else {
+        mIsOperationActive = false;
+        if (mUdfpsHandler) {
+            mUdfpsHandler->cancel();
+        }
+    }
 #ifndef IMPL_V2
     int error = mDevice->authenticate(mDevice, operationId, mUserId);
 #else
@@ -87,6 +106,10 @@ ndk::ScopedAStatus Session::authenticate(int64_t operationId,
 #endif
     if (error) {
         ALOGE("authenticate failed: %d", error);
+        mIsOperationActive = false;
+        if (mUdfpsHandler) {
+            mUdfpsHandler->cancel();
+        }
         mCb->onError(Error::UNABLE_TO_PROCESS, error);
     }
 
@@ -96,6 +119,10 @@ ndk::ScopedAStatus Session::authenticate(int64_t operationId,
 
 ndk::ScopedAStatus Session::detectInteraction(std::shared_ptr<ICancellationSignal>* out) {
     ALOGD("Detect interaction is not supported");
+    mIsOperationActive = false;
+    if (mUdfpsHandler) {
+        mUdfpsHandler->cancel();
+    }
     mCb->onError(Error::UNABLE_TO_PROCESS, 0 /* vendorCode */);
 
     *out = SharedRefBase::make<CancellationSignal>(this);
@@ -170,6 +197,10 @@ ndk::ScopedAStatus Session::resetLockout(const HardwareAuthToken& hat) {
 
 ndk::ScopedAStatus Session::onPointerDown(int32_t /*pointerId*/, int32_t x, int32_t y, float minor,
                                           float major) {
+    if (!mIsOperationActive) {
+        ALOGD("onPointerDown ignored: no active operation");
+        return ndk::ScopedAStatus::ok();
+    }
     if (mUdfpsHandler) {
         mUdfpsHandler->onFingerDown(x, y, minor, major);
     }
@@ -221,6 +252,9 @@ ndk::ScopedAStatus Session::onContextChanged(const common::OperationContext& /*c
 }
 
 ndk::ScopedAStatus Session::onPointerCancelWithContext(const PointerContext& /*context*/) {
+    if (mUdfpsHandler) {
+        mUdfpsHandler->onFingerUp();
+    }
     return ndk::ScopedAStatus::ok();
 }
 
@@ -229,6 +263,7 @@ ndk::ScopedAStatus Session::setIgnoreDisplayTouches(bool /*shouldIgnore*/) {
 }
 
 ndk::ScopedAStatus Session::cancel() {
+    mIsOperationActive = false;
     if (mUdfpsHandler) {
         mUdfpsHandler->cancel();
     }
@@ -245,6 +280,10 @@ ndk::ScopedAStatus Session::cancel() {
 
 ndk::ScopedAStatus Session::close() {
     mClosed = true;
+    mIsOperationActive = false;
+    if (mUdfpsHandler) {
+        mUdfpsHandler->cancel();
+    }
     mCb->onSessionClosed();
     AIBinder_DeathRecipient_delete(mDeathRecipient);
     return ndk::ScopedAStatus::ok();
@@ -367,6 +406,10 @@ void Session::notify(const fingerprint_msg_t* msg) {
             int32_t vendorCode = 0;
             Error result = VendorErrorFilter(msg->data.error, &vendorCode);
             ALOGD("onError(%hhd, %d)", result, vendorCode);
+            mIsOperationActive = false;
+            if (mUdfpsHandler) {
+                mUdfpsHandler->cancel();
+            }
             mCb->onError(result, vendorCode);
         } break;
         case FINGERPRINT_ACQUIRED: {
@@ -392,6 +435,12 @@ void Session::notify(const fingerprint_msg_t* msg) {
             ALOGD("onEnrollResult(fid=%d, rem=%d)", msg->data.enroll.finger.fid,
                   msg->data.enroll.samples_remaining);
 #endif
+            if (msg->data.enroll.samples_remaining == 0) {
+                mIsOperationActive = false;
+                if (mUdfpsHandler) {
+                    mUdfpsHandler->cancel();
+                }
+            }
             mCb->onEnrollmentProgress(msg->data.enroll.finger.fid,
                                       msg->data.enroll.samples_remaining);
 
@@ -427,6 +476,7 @@ void Session::notify(const fingerprint_msg_t* msg) {
                 HardwareAuthToken authToken;
                 translate(hat, authToken);
 
+                mIsOperationActive = false;
                 if (mUdfpsHandler) {
                     mUdfpsHandler->onAuthenticationSucceeded();
                 }
@@ -438,7 +488,12 @@ void Session::notify(const fingerprint_msg_t* msg) {
                 }
                 mCb->onAuthenticationFailed();
                 mLockoutTracker.addFailedAttempt();
-                checkSensorLockout();
+                if (checkSensorLockout()) {
+                    mIsOperationActive = false;
+                    if (mUdfpsHandler) {
+                        mUdfpsHandler->cancel();
+                    }
+                }
             }
         } break;
         case FINGERPRINT_TEMPLATE_ENUMERATING: {
